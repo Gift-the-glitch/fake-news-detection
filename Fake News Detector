@@ -1,0 +1,147 @@
+"""Fake news detection with TF-IDF features and classic ML classifiers.
+
+Usage:
+    python fake_news_detection.py                       # train, compare models, save the best
+    python fake_news_detection.py --predict "some text" # classify an article with the saved model
+"""
+
+import argparse
+import os
+import re
+from functools import lru_cache
+
+import joblib
+import nltk
+import pandas as pd
+from nltk.corpus import stopwords
+from nltk.stem import WordNetLemmatizer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeClassifier
+
+TRUE_URL = "https://confrecordings.ams3.digitaloceanspaces.com/1_True1.csv"
+FAKE_URL = "https://confrecordings.ams3.digitaloceanspaces.com/Fake1.csv"
+MODEL_PATH = "fake_news_model.joblib"
+LABELS = ["fake", "true"]  # 'true' is treated as the positive class
+SEED = 42
+
+# Real articles in this dataset start with a wire-service tag such as
+# "WASHINGTON (Reuters) - ". Left in, the model can just learn that tag instead
+# of anything about the content, so it is stripped before training.
+SOURCE_PREFIX = re.compile(r"^[^-]{0,120}\(Reuters\)\s*-\s*")
+
+
+@lru_cache(maxsize=1)
+def _nlp_resources():
+    nltk.download("stopwords", quiet=True)
+    nltk.download("wordnet", quiet=True)
+    stop_words = set(stopwords.words("english")) | {"reuters"}
+    return WordNetLemmatizer(), stop_words
+
+
+def clean_text(text):
+    """Strip the source tag, keep letters only, lowercase, drop stopwords, lemmatize."""
+    lemmatizer, stop_words = _nlp_resources()
+    text = SOURCE_PREFIX.sub("", str(text))
+    text = re.sub(r"[^a-zA-Z]", " ", text).lower()
+    return " ".join(lemmatizer.lemmatize(w) for w in text.split() if w not in stop_words)
+
+
+def load_data():
+    true = pd.read_csv(TRUE_URL)
+    fake = pd.read_csv(FAKE_URL)
+    print(true.head(), "\n")
+    print(fake.head(), "\n")
+
+    true["target"] = "true"
+    fake["target"] = "fake"
+    data = pd.concat([true, fake], ignore_index=True)
+
+    # 'subject' leaks the label (e.g. 'worldnews' is only in true), so keep just text + target
+    data = data[["text", "target"]].dropna()
+    print("Shape:", data.shape)
+    print(data["target"].value_counts(), "\n")
+    return data
+
+
+def train():
+    data = load_data()
+
+    data["text"] = data["text"].apply(clean_text)
+    before = len(data)
+    data = data[data["text"].str.strip() != ""]
+    data = data.drop_duplicates(subset="text")  # duplicates can land in both train and test
+    print(f"Removed {before - len(data)} empty/duplicate articles\n")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        data["text"], data["target"], test_size=0.2, random_state=SEED, stratify=data["target"]
+    )
+
+    tfidf = TfidfVectorizer(max_features=50000, sublinear_tf=True, max_df=0.9)
+    X_train_tfidf = tfidf.fit_transform(X_train)
+    X_test_tfidf = tfidf.transform(X_test)
+
+    models = {
+        "Logistic Regression": LogisticRegression(max_iter=1000),
+        "Decision Tree": DecisionTreeClassifier(random_state=SEED),
+        "Random Forest": RandomForestClassifier(n_estimators=100, n_jobs=-1, random_state=SEED),
+        "k-NN": KNeighborsClassifier(metric="cosine", n_jobs=-1),
+    }
+
+    results = {}
+    for name, model in models.items():
+        model.fit(X_train_tfidf, y_train)
+        y_pred = model.predict(X_test_tfidf)
+
+        tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=LABELS).ravel()
+        results[name] = {
+            "accuracy": accuracy_score(y_test, y_pred),
+            "f1": f1_score(y_test, y_pred, average="macro"),
+        }
+        print(f"{name}")
+        print(f"Accuracy: {results[name]['accuracy']:.4f}")
+        print(f"True Positives: {tp}, True Negatives: {tn}, False Positives: {fp}, False Negatives: {fn}")
+        print(classification_report(y_test, y_pred, labels=LABELS, digits=4))
+
+    summary = pd.DataFrame(results).T.sort_values("f1", ascending=False)
+    print("Model comparison (sorted by macro F1):")
+    print(summary.round(4), "\n")
+
+    best_name = summary.index[0]
+    pipeline = Pipeline([("tfidf", tfidf), ("clf", models[best_name])])
+    joblib.dump(pipeline, MODEL_PATH)
+    print(f"Saved best model ({best_name}) to {MODEL_PATH}")
+
+
+def prediction(news, model):
+    """Classify one article as 'fake' or 'true' with a fitted pipeline."""
+    cleaned = clean_text(news)
+    label = model.predict([cleaned])[0]
+    confidence = None
+    if hasattr(model, "predict_proba"):
+        confidence = float(model.predict_proba([cleaned]).max())
+    return label, confidence
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Fake news detection")
+    parser.add_argument("--predict", metavar="TEXT", help="classify this article text with the saved model")
+    args = parser.parse_args()
+
+    if args.predict:
+        if not os.path.exists(MODEL_PATH):
+            raise SystemExit(f"No saved model at {MODEL_PATH}. Run without --predict to train first.")
+        label, confidence = prediction(args.predict, joblib.load(MODEL_PATH))
+        suffix = f" (confidence {confidence:.1%})" if confidence is not None else ""
+        print(f"Prediction: {label}{suffix}")
+    else:
+        train()
+
+
+if __name__ == "__main__":
+    main()
